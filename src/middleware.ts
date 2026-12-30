@@ -21,11 +21,13 @@ type JwtPayload = {
   nbf?: number;
 };
 
-function decodeBase64Url(value: string): Uint8Array {
+function decodeBase64Url(value: string): Uint8Array<ArrayBuffer> {
   const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
   const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
   const binary = atob(padded);
-  return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+  return new Uint8Array(
+    Uint8Array.from(binary, (char) => char.charCodeAt(0)),
+  );
 }
 
 async function verifyJwt(token: string, secret: string): Promise<JwtPayload | null> {
