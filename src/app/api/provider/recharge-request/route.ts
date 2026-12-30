@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyToken } from '@/lib/auth';
-import { execute, queryOne } from '@/storage/database/pg-client';
+import { execute, queryOne } from '@/lib/pg-client';
+import { getSupabase } from '@/lib/supabase-client';
 
 // 获取服务商的充值申请列表
 export async function GET(request: NextRequest) {
@@ -18,20 +19,24 @@ export async function GET(request: NextRequest) {
 
     const { searchParams } = new URL(request.url);
     const providerId = searchParams.get('providerId');
-    const status = searchParams.get('status');
+    const status = (searchParams.get('status') || '').replace(/[^a-z_]/gi, '');
 
     if (!providerId) {
       return NextResponse.json({ error: '服务商ID不能为空' }, { status: 400 });
     }
+    if (decoded.role !== 'admin' && String(decoded.userId) !== providerId) {
+      return NextResponse.json({ error: '只能查看自己的充值申请' }, { status: 403 });
+    }
 
     // 查询充值申请
-    let statusFilter = status ? `AND status = '${status}'` : '';
+    const statusFilter = status ? 'AND status = $2' : '';
+    const requestParams = status ? [providerId, status] : [providerId];
     const recordsResult = await execute(
       `SELECT id, provider_id, member_id, amount, status, note, reviewed_by, reviewed_at, created_at, updated_at
        FROM energy_recharge_records
        WHERE provider_id = $1 ${statusFilter}
        ORDER BY created_at DESC`,
-      [providerId]
+      requestParams
     );
     const records: any[] = (recordsResult as any)?.rows || recordsResult || [];
 
@@ -69,7 +74,7 @@ export async function GET(request: NextRequest) {
   }
 }
 
-// 审批充值申请（操作balance而非energy_value）
+// 审批充值申请（统一操作 energy_value 主账本）
 export async function POST(request: NextRequest) {
   try {
     const authHeader = request.headers.get('authorization');
@@ -88,6 +93,9 @@ export async function POST(request: NextRequest) {
 
     if (!requestId || !providerId || !action) {
       return NextResponse.json({ error: '缺少必要参数' }, { status: 400 });
+    }
+    if (decoded.role !== 'provider' || String(decoded.userId) !== String(providerId)) {
+      return NextResponse.json({ error: '只能审批自己的充值申请' }, { status: 403 });
     }
 
     // 查询充值记录
@@ -112,46 +120,25 @@ export async function POST(request: NextRequest) {
     const memberId = record.member_id;
 
     if (action === 'approve') {
-      // 1. 检查服务商balance是否充足
-      const providerUser = await queryOne('SELECT balance FROM users WHERE id = $1', [providerId]);
-      const providerBalance = parseFloat(String(providerUser?.balance)) || 0;
+      const supabase = getSupabase();
+      const { data, error } = await supabase.rpc('ledger_approve_provider_recharge', {
+        p_request_id: requestId,
+        p_provider_user_id: providerId,
+        p_actor_user_id: decoded.userId,
+        p_note: String(note || ''),
+      });
+      if (error) throw error;
 
-      if (providerBalance < amount) {
-        return NextResponse.json({ error: '服务商收益不足，无法充值' }, { status: 400 });
-      }
-
-      // 2. 扣减服务商balance
-      await execute(
-        'UPDATE users SET balance = balance - $1, updated_at = NOW() WHERE id = $2',
-        [amount, providerId]
+      const memberInfo = await queryOne(
+        'SELECT username FROM users WHERE id::text = $1',
+        [String(memberId)],
       );
-
-      // 3. 增加会员balance
-      await execute(
-        'UPDATE users SET balance = balance + $1, updated_at = NOW() WHERE id = $2',
-        [amount, memberId]
-      );
-
-      // 4. 更新充值记录状态
-      await execute(
-        `UPDATE energy_recharge_records SET status = 'approved', reviewed_by = $1, reviewed_at = NOW(), updated_at = NOW() WHERE id = $2`,
-        [providerId, requestId]
-      );
-
-      // 5. 查询更新后余额
-      const updatedProvider = await queryOne('SELECT balance FROM users WHERE id = $1', [providerId]);
-      const updatedMember = await queryOne('SELECT balance FROM users WHERE id = $1', [memberId]);
-
-      const memberInfo = await queryOne('SELECT username FROM users WHERE id = $1', [memberId]);
-
       return NextResponse.json({
         success: true,
-        message: `已成功充值 ${amount} 智算金给 ${memberInfo?.username || '会员'}`,
-        data: {
-          amount,
-          memberBalance: parseFloat(String(updatedMember?.balance)) || 0,
-          providerBalance: parseFloat(String(updatedProvider?.balance)) || 0,
-        },
+        message: data?.already_processed
+          ? '该充值申请已处理，未重复划转'
+          : `已成功充值 ${amount} 智算金给 ${memberInfo?.username || '会员'}`,
+        data,
       });
     } else if (action === 'reject') {
       await execute(
