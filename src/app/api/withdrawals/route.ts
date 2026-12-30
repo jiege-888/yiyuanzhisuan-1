@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateRequest } from '@/lib/auth';
-import { query, queryOne, execute } from '@/lib/supabase-client';
+import { query, queryOne, execute, getSupabase } from '@/lib/supabase-client';
 
 /**
  * 统一提现API
@@ -18,8 +18,65 @@ import { query, queryOne, execute } from '@/lib/supabase-client';
  *   网点   → 总台审核
  */
 
-// 申请提现
+// 申请提现（统一走数据库事务与只追加账本）
 export async function POST(request: NextRequest) {
+  try {
+    const auth = authenticateRequest(request);
+    if (!auth) return NextResponse.json({ success: false, message: '未授权' }, { status: 401 });
+
+    const body = await request.json();
+    const amount = Number(body.amount);
+    if (!Number.isFinite(amount) || amount < 100) {
+      return NextResponse.json({ success: false, message: '最低提现金额为100元' }, { status: 400 });
+    }
+
+    const bjHour = (new Date().getUTCHours() + 8) % 24;
+    if (bjHour < 9 || bjHour >= 22) {
+      return NextResponse.json({
+        success: false,
+        message: '提现时间为早上9:00至晚上10:00，请按规定时间申请',
+      }, { status: 400 });
+    }
+
+    const alipayAccount = String(body.alipayAccount || '').trim();
+    const realName = String(body.realName || '').trim();
+    if (!alipayAccount || !realName) {
+      return NextResponse.json({ success: false, message: '请填写支付宝账号和真实姓名' }, { status: 400 });
+    }
+
+    const supabase = getSupabase();
+    const idempotencyKey = String(body.idempotencyKey || body.requestId || crypto.randomUUID());
+    const { data, error } = await supabase.rpc('ledger_create_withdrawal', {
+      p_user_id: auth.userId,
+      p_amount: amount,
+      p_alipay_account: alipayAccount,
+      p_real_name: realName,
+      p_note: String(body.note || ''),
+      p_idempotency_key: idempotencyKey,
+    });
+    if (error) throw error;
+
+    return NextResponse.json({
+      success: true,
+      message: data?.already_processed ? '该提现请求已处理，未重复扣款' : '提现申请已提交，等待审核',
+      data: {
+        withdrawalId: data?.withdrawal_id,
+        amount: data?.amount,
+        fee: data?.fee,
+        actualAmount: data?.actual_amount,
+        reviewerType: data?.reviewer_type,
+        currentBalance: data?.current_balance,
+      },
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '提现申请失败';
+    console.error('[withdrawals] POST', message);
+    return NextResponse.json({ success: false, message }, { status: 500 });
+  }
+}
+
+// Retained for reference only; the exported POST above is the production path.
+async function legacyCreateWithdrawal(request: NextRequest) {
   try {
     const auth = await authenticateRequest(request);
     if (!auth) return NextResponse.json({ success: false, message: '未授权' }, { status: 401 });
