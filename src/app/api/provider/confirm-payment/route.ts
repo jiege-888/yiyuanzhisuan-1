@@ -95,10 +95,10 @@ export async function POST(request: NextRequest) {
         const expireDate = new Date(purchaseDate);
         expireDate.setDate(expireDate.getDate() + product.period);
 
-        const totalRate = parseFloat(product.total_rate) / 100;
-        const marketRate = parseFloat(product.market_rate) / 100;
-        const expectedProfit = price * totalRate;
-        const marketFee = Math.ceil(price * marketRate);
+        const profitRate = parseFloat(product.profit_rate);
+        const marketRate = parseFloat(product.market_rate);
+        const expectedProfit = Math.round(price * profitRate) / 100;
+        const marketFee = Math.round(price * marketRate) / 100;
 
         const { data: newUserProduct, error: createUserProductError } = await client
           .from('user_products')
