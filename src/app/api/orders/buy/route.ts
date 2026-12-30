@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { query, queryOne } from '@/storage/database/pg-client';
+import { authenticateRequest } from '@/lib/auth';
 
 // 辅助函数：将PostgreSQL numeric格式转换为数字
 function parseNumeric(val: any): number {
@@ -21,8 +22,17 @@ function parseNumeric(val: any): number {
 // 购买产品接口（线下交易模式，无需收益）
 export async function POST(request: NextRequest) {
   try {
+    const auth = authenticateRequest(request);
+    if (!auth) {
+      return NextResponse.json({ error: '未登录' }, { status: 401 });
+    }
+    if (auth.role !== 'member') {
+      return NextResponse.json({ error: '仅会员可以提交购买申请' }, { status: 403 });
+    }
+
     const body = await request.json();
-    const { userId, productId } = body;
+    const { productId } = body;
+    const userId = auth.userId;
 
     if (!userId || !productId) {
       return NextResponse.json({ error: '缺少必要参数' }, { status: 400 });
@@ -151,10 +161,10 @@ export async function POST(request: NextRequest) {
     const userProductId = crypto.randomUUID();
     const purchaseDate = new Date();
     const expireDate = new Date(purchaseDate.getTime() + product.period * 24 * 60 * 60 * 1000);
-    const totalRate = parseNumeric(product.total_rate) / 100;
-    const memberActualProfit = Math.floor(productPrice * totalRate);
-    const marketRate = parseNumeric(product.market_rate) / 100;
-    const marketFee = Math.ceil(productPrice * marketRate);
+    const profitRate = parseNumeric(product.profit_rate);
+    const marketRate = parseNumeric(product.market_rate);
+    const memberActualProfit = Math.round(productPrice * profitRate) / 100;
+    const marketFee = Math.round(productPrice * marketRate) / 100;
 
     await query(
       `INSERT INTO user_products (id, user_id, product_id, purchase_price, purchase_date, expire_date, status, expected_profit, market_fee, created_at, updated_at)
