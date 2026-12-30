@@ -115,19 +115,36 @@ export async function POST(request: NextRequest) {
         const feeAmount = Math.round(withdrawal.amount * feeRate * 100) / 100;
         const branchAmount = withdrawal.amount - feeAmount;
 
-        // 网点到账95%智算金
-        await execute(
-          `UPDATE users SET energy_value = COALESCE(energy_value, 0) + $1, updated_at = NOW() WHERE id = $2`,
-          [branchAmount, auth.userId]
-        );
+        // 网点到账95%智算金，通过统一账本入账
+        const ledgerClient = getSupabase();
+        const { error: branchIncomeError } = await ledgerClient.rpc('post_ledger_entry', {
+          p_user_id: auth.userId,
+          p_asset_type: 'ENERGY',
+          p_direction: 'credit',
+          p_amount: branchAmount,
+          p_entry_type: 'withdrawal_review_income',
+          p_reference_type: 'withdrawal',
+          p_reference_id: withdrawalId,
+          p_idempotency_key: `withdrawal_review:${withdrawalId}:branch_income`,
+          p_metadata: { applicant_id: withdrawal.user_id, fee_rate: 5 },
+        });
+        if (branchIncomeError) throw branchIncomeError;
 
         // 总公司得到5%手续费沉淀（加到balance）
         const adminUser = await queryOne(`SELECT id FROM users WHERE role = 'admin' LIMIT 1`);
         if (adminUser) {
-          await execute(
-            `UPDATE users SET balance = COALESCE(balance, 0) + $1, updated_at = NOW() WHERE id = $2`,
-            [feeAmount, adminUser.id]
-          );
+          const { error: feeIncomeError } = await ledgerClient.rpc('post_ledger_entry', {
+            p_user_id: adminUser.id,
+            p_asset_type: 'ENERGY',
+            p_direction: 'credit',
+            p_amount: feeAmount,
+            p_entry_type: 'withdrawal_fee_income',
+            p_reference_type: 'withdrawal',
+            p_reference_id: withdrawalId,
+            p_idempotency_key: `withdrawal_review:${withdrawalId}:company_fee`,
+            p_metadata: { withdrawal_id: withdrawalId },
+          });
+          if (feeIncomeError) throw feeIncomeError;
         }
 
         // 网点资金流水：提现收入
@@ -160,10 +177,19 @@ export async function POST(request: NextRequest) {
         const adminReceiveAmount = withdrawal.amount - feeAmount;
 
         // 总台到账95%智算金
-        await execute(
-          `UPDATE users SET energy_value = COALESCE(energy_value, 0) + $1, updated_at = NOW() WHERE id = $2`,
-          [adminReceiveAmount, auth.userId]
-        );
+        const ledgerClient = getSupabase();
+        const { error: adminIncomeError } = await ledgerClient.rpc('post_ledger_entry', {
+          p_user_id: auth.userId,
+          p_asset_type: 'ENERGY',
+          p_direction: 'credit',
+          p_amount: adminReceiveAmount,
+          p_entry_type: 'withdrawal_review_income',
+          p_reference_type: 'withdrawal',
+          p_reference_id: withdrawalId,
+          p_idempotency_key: `withdrawal_review:${withdrawalId}:admin_income`,
+          p_metadata: { applicant_id: withdrawal.user_id, fee_rate: 5 },
+        });
+        if (adminIncomeError) throw adminIncomeError;
 
         // 总公司资金流水：提现收入
         const sb2 = getSupabase();
@@ -208,10 +234,19 @@ export async function POST(request: NextRequest) {
     } else {
       // 审核拒绝 → 退还扣除的金额（统一退还到energy_value/智算金）
       // 退还金额
-      await execute(
-        `UPDATE users SET energy_value = COALESCE(energy_value, 0) + $1, updated_at = NOW() WHERE id = $2`,
-        [withdrawal.amount, withdrawal.user_id]
-      );
+      const ledgerClient = getSupabase();
+      const { error: refundError } = await ledgerClient.rpc('post_ledger_entry', {
+        p_user_id: withdrawal.user_id,
+        p_asset_type: 'ENERGY',
+        p_direction: 'credit',
+        p_amount: withdrawal.amount,
+        p_entry_type: 'withdrawal_refund',
+        p_reference_type: 'withdrawal',
+        p_reference_id: withdrawalId,
+        p_idempotency_key: `withdrawal_review:${withdrawalId}:refund`,
+        p_metadata: { reason: rejectReason || '审核拒绝' },
+      });
+      if (refundError) throw refundError;
 
       // 更新提现记录状态
       await execute(
